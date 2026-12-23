@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 import logging
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar, cast
 
 from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.core import Context, HomeAssistant, callback
@@ -26,6 +27,7 @@ from .const import (
     COMMAND_CONFIRM_TIMEOUT,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MAX_FAILED_POLLS,
     SETTINGS_POLL_INTERVAL,
 )
 
@@ -54,6 +56,17 @@ class _PendingCommand:
 
     value: int | bool
     expires_at: float
+
+
+@dataclass
+class _FailedCommands:
+    """The values of failed commands the matrix may have applied anyway."""
+
+    # The value of every command, with the context of its service call.
+    contexts: dict[int | bool, Context | None]
+
+    # Loop time of the last failure.
+    failed_at: float
 
 
 class _PendingState:
@@ -204,6 +217,23 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
         # behind each other, so only the latest one may publish its outcome.
         self._latest_commands: dict[tuple[_Section, int], object] = {}
 
+        # The value to return to if the latest command per port fails. It is the
+        # last one that did not come from an unconfirmed command, as several
+        # commands may follow each other before the first one fails.
+        self._known_values: dict[tuple[_Section, int], int | bool | None] = {}
+
+        # Commands for the same port are sent strictly one after another, so a
+        # command that is sent again cannot overtake a later one.
+        self._port_locks: defaultdict[tuple[str, int], asyncio.Lock] = defaultdict(
+            asyncio.Lock
+        )
+
+        # Failed commands whose outcome no poll has shown yet.
+        self._failed_commands: dict[tuple[_Section, int], _FailedCommands] = {}
+
+        # The number of polls that failed in a row.
+        self._failed_polls = 0
+
         # Loop time at which the last complete read of the settings started.
         self._settings_read_at: float | None = None
 
@@ -317,7 +347,8 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
         The matrix does not report the power state of a sink, so there is no
         state to publish and nothing to reconcile with a later poll.
         """
-        await self._async_command(self.client.async_set_cec_power(output, power_on))
+        async with self._port_locks["cec_power", output]:
+            await self._async_command(self.client.async_set_cec_power(output, power_on))
 
     async def _async_set_value(
         self,
@@ -342,7 +373,9 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
         minute, while a command costs less than a tenth of a second.
         """
         key = (section, port)
-        previous = self.data[section].get(port)
+
+        if key not in self._latest_commands:
+            self._known_values[key] = self.data[section].get(port)
 
         token = object()
         self._latest_commands[key] = token
@@ -350,22 +383,30 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
         self._async_apply(section, port, value, context)
 
         try:
-            confirmed = await self._async_command(send())
+            async with self._port_locks[key]:
+                confirmed = await self._async_command(send())
 
         # A command that is cancelled, for example by stopping the script that
         # issued it while it waits for its turn, leaves the value as unknown
         # as a failed one.
         except (HomeAssistantError, asyncio.CancelledError):
+            self._remember_failed_command(key, value, context)
+
             if self._latest_commands.get(key) is token:
                 del self._latest_commands[key]
-                self._async_revert(section, port, previous, context)
+                self._async_revert(section, port, self._known_values.pop(key), context)
 
             raise
 
+        # The confirmation settles what became of the commands before it.
+        self._failed_commands.pop(key, None)
+
         if self._latest_commands.get(key) is not token:
+            self._known_values[key] = confirmed
             return
 
         del self._latest_commands[key]
+        del self._known_values[key]
 
         if confirmed == value:
             # The confirmation restarts the window in which a poll that began
@@ -373,6 +414,17 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
             self._pending.record(section, port, confirmed)
         else:
             self._async_apply(section, port, confirmed, context)
+
+    def _remember_failed_command(
+        self,
+        key: tuple[_Section, int],
+        value: int | bool,
+        context: Context | None,
+    ) -> None:
+        """Remember a command the matrix may have applied despite the failure."""
+        failed = self._failed_commands.setdefault(key, _FailedCommands({}, 0.0))
+        failed.contexts[value] = context
+        failed.failed_at = self.hass.loop.time()
 
     async def _async_command(self, command: Coroutine[Any, Any, _ResultT]) -> _ResultT:
         """Run a command of the user and report a failure to the frontend.
@@ -429,7 +481,8 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
         that timed out may still have reached it. No value is kept against the
         next poll, which shows the actual state. The routing is read on every
         poll anyway, while the settings are read right away instead of after
-        the regular interval.
+        the regular interval. That poll is requested immediately, so a command
+        that only lost its confirmation shows up without delay.
         """
         if self.data is None:
             return
@@ -447,6 +500,49 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
             values[port] = previous
 
         self._async_publish({**self.data, section: values}, context)
+
+        self.config_entry.async_create_background_task(
+            self.hass,
+            self.async_request_refresh(),
+            "av_access_refresh_after_failure",
+        )
+
+    @callback
+    def _async_publish_failed_commands(
+        self,
+        status: AVAccessStatus,
+        read: list[tuple[_Section, int]],
+        started: float,
+    ) -> None:
+        """Publish the values of failed commands the matrix applied anyway.
+
+        Only the confirmation of such a command got lost, so its value is
+        published as the one of the command. It would otherwise be reported as a
+        change made at the matrix.
+        """
+        for key in read:
+            # The value of a command that is still on its way hides the one
+            # that was read.
+            if key in self._latest_commands or key not in self._failed_commands:
+                continue
+
+            section, port = key
+            failed = self._failed_commands[key]
+            value = status[section][port]
+
+            if value in failed.contexts:
+                del self._failed_commands[key]
+
+                if value != self.data[section].get(port):
+                    self._async_publish(
+                        {**self.data, section: {**self.data[section], port: value}},
+                        failed.contexts[value],
+                    )
+
+            # A poll that started before the failure may have read the port
+            # before the command reached the matrix.
+            elif started >= failed.failed_at:
+                del self._failed_commands[key]
 
     @callback
     def _async_publish(self, data: AVAccessStatus, context: Context | None) -> None:
@@ -469,19 +565,48 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
             self._command_context = None
 
     async def _async_update_data(self) -> AVAccessStatus:
-        """Fetch the latest state of the matrix."""
-        try:
-            return await self._async_fetch_status()
+        """Fetch the latest state of the matrix.
 
-        except AVAccessConnectionError as err:
+        A poll that fails after the setup keeps the last known state until
+        several polls failed in a row.
+        """
+        try:
+            status = await self._async_fetch_status()
+
+        except AVAccessError as err:
+            self._failed_polls += 1
+
+            if (
+                self.data is not None
+                and self.last_update_success
+                and self._failed_polls < MAX_FAILED_POLLS
+            ):
+                _LOGGER.debug(
+                    "Poll %s of %s failed, keeping the last state: %s",
+                    self._failed_polls,
+                    MAX_FAILED_POLLS,
+                    err,
+                )
+
+                return self.data
+
+            self._raise_update_failed(err)
+
+        self._failed_polls = 0
+
+        return status
+
+    @staticmethod
+    def _raise_update_failed(err: AVAccessError) -> NoReturn:
+        """Report a failed poll to the coordinator."""
+        if isinstance(err, AVAccessConnectionError):
             raise UpdateFailed(
                 f"Unable to connect to the AV Access matrix: {err}"
             ) from err
 
-        except AVAccessError as err:
-            raise UpdateFailed(
-                f"Error communicating with the AV Access matrix: {err}"
-            ) from err
+        raise UpdateFailed(
+            f"Error communicating with the AV Access matrix: {err}"
+        ) from err
 
     async def _async_fetch_status(self) -> AVAccessStatus:
         """Read the routing, and the settings of every port once they are due.
@@ -533,11 +658,20 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
                     audio_mute, cec_auto, cec_delay, read
                 )
 
+            # The matrix just reported its routing, so it is reachable. A lost
+            # answer about a setting must not discard the routing, the settings
+            # keep their values and are read again by the next poll.
+            except AVAccessError as err:
+                self._settings_stale = True
+
+                _LOGGER.debug("Unable to read all settings of the matrix: %s", err)
+
             except BaseException:
                 self._settings_stale = True
                 raise
 
-            self._settings_read_at = started
+            else:
+                self._settings_read_at = started
 
         status: AVAccessStatus = {
             "outputs": outputs,
@@ -563,6 +697,7 @@ class AVAccessCoordinator(DataUpdateCoordinator[AVAccessStatus]):
             )
 
         self._pending.carry(status, read_keys)
+        self._async_publish_failed_commands(status, read, started)
 
         return status
 

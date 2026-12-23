@@ -23,6 +23,7 @@ from homeassistant.const import CONF_HOST
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
     CONF_EDID_LABELS,
@@ -162,16 +163,25 @@ def async_remap_edid_labels(
 
 
 @callback
-def async_start_edid_list_refresh(hass: HomeAssistant, entry: ConfigEntry) -> None:
+def async_start_edid_list_refresh(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: DataUpdateCoordinator[Any],
+) -> None:
     """Read the EDID list of the matrix until it succeeds.
 
-    The built-in list only stands in while the web interface of the matrix
-    cannot be read, for example because the matrix was switched off while Home
-    Assistant started. A repair issue tells the user meanwhile, so the warning
-    in the log is only written once.
+    The list is read on every start and whenever the matrix is back after it
+    was unavailable, as it was off or restarting then and may run a new
+    firmware.
+
+    The built-in list only stands in until the web interface of the matrix
+    could be read once. A repair issue tells the user meanwhile, so the warning
+    in the log is only written once. A list the matrix provided before stays in
+    use while it cannot be read again, which needs no attention.
     """
     unsubscribe: CALLBACK_TYPE | None = None
     warned = False
+    available = coordinator.last_update_success
 
     @callback
     def _async_stop() -> None:
@@ -192,6 +202,15 @@ def async_start_edid_list_refresh(hass: HomeAssistant, entry: ConfigEntry) -> No
             )
 
         except EdidListNotFoundError as err:
+            if entry.data.get(CONF_EDID_OPTIONS_SOURCE) == EDID_SOURCE_DEVICE:
+                _LOGGER.debug(
+                    "Unable to read the EDID list of the AV Access matrix at %s "
+                    "again, keeping the known one: %s",
+                    host,
+                    err,
+                )
+                return
+
             _LOGGER.log(
                 logging.DEBUG if warned else logging.WARNING,
                 "Unable to read the EDID list of the AV Access matrix at %s, "
@@ -224,16 +243,35 @@ def async_start_edid_list_refresh(hass: HomeAssistant, entry: ConfigEntry) -> No
         if list_changed:
             hass.config_entries.async_schedule_reload(entry.entry_id)
 
-    unsubscribe = async_track_time_interval(
-        hass,
-        _async_refresh,
-        timedelta(seconds=EDID_LIST_RETRY_INTERVAL),
-        name="AV Access EDID list",
-        cancel_on_shutdown=True,
-    )
+    @callback
+    def _async_start() -> None:
+        nonlocal unsubscribe
+
+        _async_stop()
+
+        unsubscribe = async_track_time_interval(
+            hass,
+            _async_refresh,
+            timedelta(seconds=EDID_LIST_RETRY_INTERVAL),
+            name="AV Access EDID list",
+            cancel_on_shutdown=True,
+        )
+        entry.async_create_background_task(
+            hass,
+            _async_refresh(),
+            "av_access_edid_list",
+        )
+
+    @callback
+    def _async_handle_availability() -> None:
+        nonlocal available
+
+        was_available = available
+        available = coordinator.last_update_success
+
+        if available and not was_available:
+            _async_start()
+
     entry.async_on_unload(_async_stop)
-    entry.async_create_background_task(
-        hass,
-        _async_refresh(),
-        "av_access_edid_list",
-    )
+    entry.async_on_unload(coordinator.async_add_listener(_async_handle_availability))
+    _async_start()

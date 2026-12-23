@@ -105,8 +105,12 @@ routing and after about a minute for the other settings. A command issued by Hom
 right away, before it is sent to the matrix, so the dashboard reacts at once
 even while other commands are still waiting for their turn. The value the
 matrix confirms replaces it, and a command that fails restores the previous
-value and reports an error. The action itself, for example in a script, still
+value, reports an error and reads the actual state right away. A command whose
+connection fails is sent once more before that. The action itself, for example in a script, still
 finishes only once the matrix has confirmed the command.
+
+A single lost answer does not make the entities unavailable. They keep their
+last state until three polls in a row have failed.
 
 A change the integration finds during a poll was made at the front panel or with
 the remote control, so it is reported to the logbook as "was changed at the
@@ -136,7 +140,10 @@ the integration is set up or reconfigured, as it depends on the firmware. If
 the web interface cannot be reached, the list of the 4KMX44-H2 is used instead,
 a repair issue under **Settings → System → Repairs** says so, and the
 integration tries again every 15 minutes and on every start until it succeeds.
-The entry of the web interface that uploads an EDID file is not offered.
+The list is also read again on every start and when the matrix is back after an
+outage, so it follows a firmware update. The entry of the web interface that
+uploads an EDID file is not offered. An input that uses an uploaded EDID shows
+its number, for example `EDID 15`.
 
 The connection details can be changed later without losing the entities through
 **Settings → Devices & services → AV Access → Reconfigure**. The address may
