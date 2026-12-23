@@ -72,6 +72,22 @@ GREETING_TIMEOUT = 0.5
 # A command the matrix discarded is sent this many times more.
 DISCARDED_COMMAND_RETRIES = 1
 
+# A command of the user whose connection was refused or dropped is sent this
+# many times more, after a short pause in seconds. A command that timed out is
+# not, as the user has already waited for seconds by then.
+CONNECTION_RETRIES = 1
+CONNECTION_RETRY_DELAY = 0.3
+
+# Seconds a polling command may take while a command of the user waits. An
+# answer takes less than a tenth of a second, so a polling command that is still
+# running after this time hangs and makes way.
+POLL_YIELD_TIMEOUT = 0.5
+
+# A poll that fails keeps the last known state until this many polls failed in
+# a row. A single lost answer would otherwise make every entity unavailable,
+# and Home Assistant silently drops an action on an unavailable entity.
+MAX_FAILED_POLLS = 3
+
 # Used until the matrix reports a model the port count can be derived from.
 DEFAULT_INPUT_COUNT = 4
 DEFAULT_OUTPUT_COUNT = 4
@@ -111,12 +127,15 @@ CONF_EDID_OPTIONS_SOURCE = "edid_options_source"
 EDID_SOURCE_DEVICE = "device"
 EDID_SOURCE_FALLBACK = "fallback"
 
+# Shown while an input uses an EDID that is missing from the list.
+UNLISTED_EDID_OPTION = "EDID {value}"
+
 # Seconds the web interface may take to hand out its page with the EDID list.
 EDID_LIST_TIMEOUT = 10.0
 
-# Seconds between two attempts to read the EDID list while the built-in list
-# stands in for it, for example because the matrix was switched off while Home
-# Assistant started.
+# Seconds between two attempts to read the EDID list until one succeeds, for
+# example because the web interface of the matrix starts later than its Telnet
+# port.
 EDID_LIST_RETRY_INTERVAL = 900
 
 # Repair issues, raised once per entry. The ID of an issue ends with the ID of

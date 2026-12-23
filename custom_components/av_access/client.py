@@ -10,6 +10,7 @@ user go first.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,17 +19,20 @@ import heapq
 import itertools
 import logging
 import re
-from typing import NamedTuple, TypedDict
+from typing import Any, NamedTuple, TypedDict
 
 from .const import (
     CLOSE_TIMEOUT,
     CONNECT_TIMEOUT,
+    CONNECTION_RETRIES,
+    CONNECTION_RETRY_DELAY,
     DEFAULT_INPUT_COUNT,
     DEFAULT_OUTPUT_COUNT,
     DISCARDED_COMMAND_RETRIES,
     GREETING_TIMEOUT,
     IDLE_TIMEOUT,
     MANUFACTURER,
+    POLL_YIELD_TIMEOUT,
     READ_TIMEOUT,
 )
 
@@ -407,6 +411,10 @@ class CommandPriority(IntEnum):
     POLL = 1
 
 
+class _PollInterruptedError(Exception):
+    """Raised when a hanging polling command made way for the user."""
+
+
 class _CommandGate:
     """Send the commands to one matrix one at a time and decide which goes next.
 
@@ -416,6 +424,10 @@ class _CommandGate:
     answer takes less than a tenth of a second, and it lets a command of the
     user overtake the polling commands that are already waiting. Commands of
     the same priority keep the order in which they arrived.
+
+    A polling command that is already running is left alone as long as it
+    answers in the usual time. One that hangs is ended once a command of the
+    user waits, which would otherwise wait for the timeouts of the poll.
     """
 
     def __init__(self) -> None:
@@ -429,6 +441,11 @@ class _CommandGate:
         self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
         self._sequence = itertools.count()
 
+        # The time limit of the polling command that is running, and the time
+        # from which it has to make way for a command of the user.
+        self._poll_limit: asyncio.Timeout | None = None
+        self._poll_yields_at = 0.0
+
     async def async_acquire(self, priority: CommandPriority) -> None:
         """Wait until the matrix may receive the next command."""
         loop = asyncio.get_running_loop()
@@ -439,6 +456,7 @@ class _CommandGate:
             self._loop = loop
             self._busy = False
             self._waiters.clear()
+            self._poll_limit = None
 
         if not self._busy:
             self._busy = True
@@ -447,6 +465,9 @@ class _CommandGate:
         waiter: asyncio.Future[None] = loop.create_future()
 
         heapq.heappush(self._waiters, (priority, next(self._sequence), waiter))
+
+        if priority is CommandPriority.USER:
+            self._limit_poll()
 
         try:
             await waiter
@@ -458,6 +479,37 @@ class _CommandGate:
                 self._grant_next()
 
             raise
+
+    async def async_run_poll(self, command: Coroutine[Any, Any, str]) -> str:
+        """Run a polling command that makes way for the user once it hangs."""
+        loop = asyncio.get_running_loop()
+
+        try:
+            async with asyncio.timeout(None) as limit:
+                self._poll_limit = limit
+                self._poll_yields_at = loop.time() + POLL_YIELD_TIMEOUT
+
+                # A command of the user may have queued up right after this turn
+                # was granted.
+                if any(
+                    priority is CommandPriority.USER and not waiter.done()
+                    for priority, _, waiter in self._waiters
+                ):
+                    self._limit_poll()
+
+                try:
+                    return await command
+
+                finally:
+                    self._poll_limit = None
+
+        except TimeoutError as err:
+            raise _PollInterruptedError from err
+
+    def _limit_poll(self) -> None:
+        """Limit the time the running polling command has left."""
+        if self._poll_limit is not None and not self._poll_limit.expired():
+            self._poll_limit.reschedule(self._poll_yields_at)
 
     def release(self) -> None:
         """End the current turn and hand it to the next waiting command."""
@@ -521,6 +573,9 @@ class AVAccessClient:
         # unknown until the first connection tells.
         self._greets_on_connect: bool | None = None
 
+        # Whether a matrix that seemed not to greet was given a second chance.
+        self._greeting_rechecked = False
+
     async def async_send_command(
         self,
         command: str,
@@ -535,30 +590,88 @@ class AVAccessClient:
         with nothing but the greeting, so such a command is sent again. Only a
         command that is answered like this every time reaches the caller that
         way, which then means the matrix does not know it.
+
+        A command of the user is also sent again if its connection failed. All
+        of them set a fixed value, so sending one twice does no harm. A poll is
+        not worth it, as the next one follows anyway.
         """
         retries = DISCARDED_COMMAND_RETRIES
+        connection_retries = (
+            CONNECTION_RETRIES if priority is CommandPriority.USER else 0
+        )
 
         while True:
             await self._gate.async_acquire(priority)
 
             try:
-                response = await self._async_execute_command(command)
+                if priority is CommandPriority.USER:
+                    response = await self._async_execute_command(command)
+                else:
+                    response = await self._gate.async_run_poll(
+                        self._async_execute_command(command)
+                    )
+
+            except _PollInterruptedError:
+                _LOGGER.debug(
+                    "The matrix at %s did not answer %r while a command of the "
+                    "user was waiting, sending it again afterwards",
+                    self._host,
+                    command,
+                )
+                continue
+
+            except AVAccessTimeoutError:
+                raise
+
+            except AVAccessConnectionError as err:
+                if connection_retries <= 0:
+                    raise
+
+                connection_retries -= 1
+
+                _LOGGER.debug("Sending %r again: %s", command, err)
+
+            else:
+                if retries <= 0 or not self._is_discarded(response):
+                    return response
+
+                retries -= 1
+
+                _LOGGER.debug(
+                    "The matrix at %s discarded %r, sending it again",
+                    self._host,
+                    command,
+                )
+                continue
 
             finally:
                 self._gate.release()
 
-            if retries <= 0 or not (
-                self._greets_on_connect and is_greeting_only(response)
-            ):
-                return response
+            await asyncio.sleep(CONNECTION_RETRY_DELAY)
 
-            retries -= 1
+    def _is_discarded(self, response: str) -> bool:
+        """Return whether the matrix discarded the command it answers.
 
-            _LOGGER.debug(
-                "The matrix at %s discarded %r, sending it again",
-                self._host,
-                command,
-            )
+        A matrix whose first greeting was slow, for example while it was still
+        starting, looks like one that does not greet. Its commands are then
+        sent too early and may be discarded, so the first answer that suggests
+        so makes the next connection wait for a greeting once more.
+        """
+        if not is_greeting_only(response):
+            # A greeting ahead of an answer can only come from a matrix that
+            # greets its connections.
+            if parse_greeting_model(response) is not None:
+                self._greets_on_connect = True
+
+            return False
+
+        if self._greets_on_connect is False and not self._greeting_rechecked:
+            self._greeting_rechecked = True
+            self._greets_on_connect = None
+
+            return True
+
+        return bool(self._greets_on_connect)
 
     async def async_get_device_info(
         self,

@@ -63,15 +63,15 @@ async def async_setup_entry(
         PLATFORMS,
     )
 
-    # An entry that was set up before the EDID list was read from the matrix,
-    # or while its web interface could not be read, uses the built-in list. The
-    # list of the matrix is read in the background instead of delaying the
-    # start, and the entry reloads once it differs. This only starts once the
-    # matrix answered, so a setup that is retried does not start it each time.
+    # A firmware update can change the EDIDs and their numbers, and an entry
+    # may still use the built-in list. The list of the matrix is read in the
+    # background instead of delaying the start, and the entry reloads once it
+    # differs. This only starts once the matrix answered, so a setup that is
+    # retried does not start it each time.
     if entry.data.get(CONF_EDID_OPTIONS_SOURCE) == EDID_SOURCE_DEVICE:
         async_delete_edid_list_fallback_issue(hass, entry)
-    else:
-        async_start_edid_list_refresh(hass, entry)
+
+    async_start_edid_list_refresh(hass, entry, coordinator)
 
     return True
 

@@ -13,6 +13,7 @@ from .const import (
     ATTR_INPUT_OPTIONS,
     TRANSLATION_KEY_INPUT_EDID,
     TRANSLATION_KEY_OUTPUT_INPUT,
+    UNLISTED_EDID_OPTION,
 )
 from .coordinator import AVAccessCoordinator
 from .entity import AVAccessEntity
@@ -143,8 +144,6 @@ class AVAccessEdidSelect(AVAccessEntity, SelectEntity):
         self._option_by_value = options
         self._value_by_option = values_by_option(options)
 
-        self._attr_options = list(options.values())
-
         # The number is the value the matrix itself uses for an EDID, so it
         # survives renaming the EDID as well as a list that changes its order.
         self._attr_extra_state_attributes = {ATTR_EDID_OPTIONS: dict(options)}
@@ -156,6 +155,31 @@ class AVAccessEdidSelect(AVAccessEntity, SelectEntity):
         self._name_after_input(input_number)
 
     @property
+    def options(self) -> list[str]:
+        """Return the EDIDs to choose from.
+
+        An input can use an EDID the list leaves out, such as one uploaded in
+        the web interface. A select can only show one of its options, so that
+        EDID is one of them for as long as the input uses it.
+        """
+        options = list(self._option_by_value.values())
+
+        if (unlisted := self._unlisted_option) is not None:
+            options.append(unlisted)
+
+        return options
+
+    @property
+    def _unlisted_option(self) -> str | None:
+        """Return the option of the current EDID if the list leaves it out."""
+        value = self.coordinator.data["edid"].get(self._input)
+
+        if value is None or value in self._option_by_value:
+            return None
+
+        return UNLISTED_EDID_OPTION.format(value=value)
+
+    @property
     def current_option(self) -> str | None:
         """Return the currently selected EDID."""
         value = self.coordinator.data["edid"].get(self._input)
@@ -163,10 +187,15 @@ class AVAccessEdidSelect(AVAccessEntity, SelectEntity):
         if value is None:
             return None
 
-        return self._option_by_value.get(value)
+        return self._option_by_value.get(value) or self._unlisted_option
 
     async def async_select_option(self, option: str) -> None:
         """Select an EDID."""
+        # The input already uses this EDID, and the matrix may not accept its
+        # number as a command.
+        if option == self._unlisted_option:
+            return
+
         edid = self._value_by_option.get(option)
 
         if edid is None:

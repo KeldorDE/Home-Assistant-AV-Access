@@ -11,6 +11,23 @@ Tags are named after the version itself, for example `1.0.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- Show the entities as unavailable only after three failed polls in a row
+- Read the EDID list again on every start and whenever the matrix is back after an outage
+
+### Fixed
+
+- Keep the routing up to date when the matrix does not answer a query of another setting
+- Send a command once more if the connection to the matrix fails
+- Send a command without waiting for a poll that hangs
+- Show the actual state right away after a failed command
+- No longer report a command whose confirmation got lost as a change at the matrix
+- Show the previous input again if several quick commands for an output fail
+- Show an EDID that is not in the list, such as an uploaded one, by its number instead of as unknown
+- Download diagnostics also while the matrix cannot be reached
+- Wait for the welcome line again after the matrix was slow to send the first one
+
 ## [3.0.0] - 2026-11-17
 
 ### Added
